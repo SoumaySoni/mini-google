@@ -60,24 +60,42 @@ export class UrlFrontier {
   }
 
   /**
+   * Atomically claims and removes the next available URL from the queue (FIFO)
+   * for a worker to process.
+   *
+   * Synchronous execution guarantees no two concurrent workers in the event loop
+   * can claim the same URL. Already-visited URLs are skipped, and `seen`
+   * retains claimed URLs so deduplication prevents them from being re-queued.
+   *
+   * @returns The next available URL string, or null if no work is currently available.
+   */
+  claimNext(): string | null {
+    while (!this.isEmpty()) {
+      const nextUrl = this.queue[this.head++];
+
+      // Memory cleanup: compact array when head offset grows large
+      if (this.head > 1000 && this.head >= this.queue.length / 2) {
+        this.queue = this.queue.slice(this.head);
+        this.head = 0;
+      }
+
+      if (this.visited.has(nextUrl)) {
+        continue;
+      }
+
+      return nextUrl;
+    }
+
+    return null;
+  }
+
+  /**
    * Retrieves and removes the next URL from the front of the queue (FIFO).
    *
    * @returns The next URL string, or null if the queue is empty.
    */
   next(): string | null {
-    if (this.isEmpty()) {
-      return null;
-    }
-
-    const nextUrl = this.queue[this.head++];
-
-    // Memory cleanup: compact array when head offset grows large
-    if (this.head > 1000 && this.head >= this.queue.length / 2) {
-      this.queue = this.queue.slice(this.head);
-      this.head = 0;
-    }
-
-    return nextUrl;
+    return this.claimNext();
   }
 
   /**

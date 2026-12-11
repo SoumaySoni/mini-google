@@ -11,7 +11,7 @@
 import * as cheerio from "cheerio";
 import { extractLinks, extractText, normalizeUrl, normalizeUrls } from "./extractor";
 import { UrlFrontier } from "./frontier";
-import { initDb, savePage, getPageCount } from "./db";
+import { initDb, savePage, getPageCount, closeDb } from "./db";
 import { saveCrawledPage } from "./page-repository";
 import { isUrlAllowed } from "./robots";
 
@@ -53,10 +53,27 @@ export interface FrontierStats {
 export interface CrawlOptions {
   timeoutMs?: number;
   delayMs?: number;
+  concurrency?: number;
   maxRetries?: number;
   retryDelayMs?: number;
   silent?: boolean;
   onPageCrawled?: (page: CrawledPage, stats: FrontierStats) => void;
+}
+
+export interface CrawlerStats {
+  workers: number;
+  pagesAttempted: number;
+  pagesSucceeded: number;
+  pagesFailed: number;
+  pagesBlockedByRobots: number;
+  urlsDiscovered: number;
+  urlsQueued: number;
+  retries: number;
+  startTime: number;
+  endTime: number;
+  durationMs: number;
+  throughput: number;
+  queueRemaining: number;
 }
 
 export interface CrawlReport {
@@ -67,6 +84,7 @@ export interface CrawlReport {
   pages: CrawledPage[];
   queueRemaining: string[];
   frontierStats: FrontierStats;
+  stats: CrawlerStats;
   durationMs: number;
 }
 
@@ -126,7 +144,8 @@ export async function fetchWebpage(
   timeoutMs: number = 10000,
   maxRetries: number = 3,
   retryDelayMs: number = 1000,
-  logFn: (msg: string) => void = console.log
+  logFn: (msg: string) => void = console.log,
+  onRetry?: () => void
 ): Promise<CrawlResult> {
   // Validate and parse the URL
   let parsedUrl: URL;
@@ -144,6 +163,7 @@ export async function fetchWebpage(
 
   while (attempt <= maxRetries) {
     if (attempt > 0) {
+      onRetry?.();
       logFn(`Retry ${attempt}/${maxRetries}`);
       await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
     }
@@ -241,6 +261,7 @@ export async function crawl(
 ): Promise<CrawlReport> {
   const startTime = Date.now();
   const limit = Math.max(1, Math.floor(maxPages));
+  const workerCount = Math.max(1, Math.floor(options.concurrency ?? 3));
   const log = options.silent ? () => {} : console.log;
 
   // Validate and normalize the start URL
@@ -256,6 +277,7 @@ export async function crawl(
   log(`🕷️  Mini Google Web Crawler`);
   log(`🎯 Starting URL : ${normalizedStart}`);
   log(`🌐 Target Domain: ${targetDomain} (Same-domain only)`);
+  log(`👷 Workers      : ${workerCount}`);
   log(`📑 Page Limit   : ${limit}`);
   log(`======================================================\n`);
 
@@ -264,139 +286,236 @@ export async function crawl(
 
   const frontier = new UrlFrontier();
   const visited = new Set<string>();
-  frontier.add(normalizedStart);
+
+  const crawlerStats: CrawlerStats = {
+    workers: workerCount,
+    pagesAttempted: 0,
+    pagesSucceeded: 0,
+    pagesFailed: 0,
+    pagesBlockedByRobots: 0,
+    urlsDiscovered: 0,
+    urlsQueued: 0,
+    retries: 0,
+    startTime,
+    endTime: startTime,
+    durationMs: 0,
+    throughput: 0,
+    queueRemaining: 0,
+  };
+
+  if (frontier.add(normalizedStart)) {
+    crawlerStats.urlsQueued++;
+  }
 
   const pages: CrawledPage[] = [];
   let pagesCrawled = 0;
+  let activeWorkers = 0;
+  let waiters: Array<() => void> = [];
 
-  while (!frontier.isEmpty() && pagesCrawled < limit) {
-    const currentUrl = frontier.next();
-    if (!currentUrl) {
-      break;
+  const notifyWaiters = () => {
+    const pending = waiters;
+    waiters = [];
+    for (const wake of pending) {
+      wake();
     }
+  };
 
-    // Prevent duplicate crawls: skip if already visited
-    if (visited.has(currentUrl) || frontier.isVisited(currentUrl)) {
-      continue;
-    }
+  const waitForWork = () =>
+    new Promise<void>((resolve) => {
+      waiters.push(resolve);
+    });
 
-    // Mark as visited/evaluated
-    visited.add(currentUrl);
-    frontier.markVisited(currentUrl);
-
-    // Check robots.txt permissions before fetching
-    const allowed = await isUrlAllowed(currentUrl, "MiniGoogleBot", options.timeoutMs ?? 5000);
-    if (!allowed) {
-      log(`Blocked by robots.txt:\n${currentUrl}`);
-      continue;
-    }
-
-    pagesCrawled++;
-    log(`Crawling: ${currentUrl}`);
-
-    let crawledPage: CrawledPage;
-
-    try {
-      const result = await fetchWebpage(
-        currentUrl,
-        options.timeoutMs ?? 10000,
-        options.maxRetries ?? 3,
-        options.retryDelayMs ?? 1000,
-        log
-      );
-
-      // Track redirected final URL as visited as well
-      if (result.url && result.url !== currentUrl) {
-        visited.add(result.url);
-        frontier.markVisited(result.url);
+  const runWorker = async (workerId: number): Promise<void> => {
+    while (true) {
+      if (pagesCrawled >= limit) {
+        notifyWaiters();
+        break;
       }
 
-      // Store crawled page in PostgreSQL via Prisma repository
-      const stored = await saveCrawledPage(result);
+      const currentUrl = frontier.claimNext();
 
-      // Filter extracted links for same domain only and not already visited
-      const sameDomainLinks: string[] = [];
-      const externalLinks: string[] = [];
+      if (!currentUrl) {
+        // Frontier is empty, but other workers may still be fetching and discovering links
+        if (activeWorkers === 0) {
+          notifyWaiters();
+          break;
+        }
+        await waitForWork();
+        continue;
+      }
 
-      for (const link of result.links) {
-        if (isSameDomain(link, normalizedStart)) {
-          if (!visited.has(link) && !frontier.isVisited(link)) {
-            sameDomainLinks.push(link);
+      // Prevent duplicate crawls: skip if already visited
+      if (visited.has(currentUrl) || frontier.isVisited(currentUrl)) {
+        continue;
+      }
+
+      activeWorkers++;
+      let shouldDelay = false;
+
+      try {
+        // Mark as visited/evaluated
+        visited.add(currentUrl);
+        frontier.markVisited(currentUrl);
+
+        // Check robots.txt permissions before fetching
+        const allowed = await isUrlAllowed(currentUrl, "MiniGoogleBot", options.timeoutMs ?? 5000);
+        if (!allowed) {
+          crawlerStats.pagesBlockedByRobots++;
+          log(`[Worker ${workerId}] Blocked by robots.txt:\n${currentUrl}`);
+          continue;
+        }
+
+        // Re-check page limit after async robots.txt check
+        if (pagesCrawled >= limit) {
+          notifyWaiters();
+          break;
+        }
+
+        pagesCrawled++;
+        crawlerStats.pagesAttempted++;
+        shouldDelay = true;
+        log(`[Worker ${workerId}] Crawling: ${currentUrl}`);
+
+        let crawledPage: CrawledPage;
+
+        try {
+          const result = await fetchWebpage(
+            currentUrl,
+            options.timeoutMs ?? 10000,
+            options.maxRetries ?? 3,
+            options.retryDelayMs ?? 1000,
+            log,
+            () => {
+              crawlerStats.retries++;
+            }
+          );
+
+          // Track redirected final URL as visited as well
+          if (result.url && result.url !== currentUrl) {
+            visited.add(result.url);
+            frontier.markVisited(result.url);
           }
-        } else {
-          externalLinks.push(link);
+
+          // Store crawled page in PostgreSQL via Prisma repository
+          const stored = await saveCrawledPage(result);
+
+          crawlerStats.pagesSucceeded++;
+          crawlerStats.urlsDiscovered += result.links.length;
+
+          // Filter extracted links for same domain only and not already visited
+          const sameDomainLinks: string[] = [];
+          const externalLinks: string[] = [];
+
+          for (const link of result.links) {
+            if (isSameDomain(link, normalizedStart)) {
+              if (!visited.has(link) && !frontier.isVisited(link)) {
+                sameDomainLinks.push(link);
+              }
+            } else {
+              externalLinks.push(link);
+            }
+          }
+
+          // Add new unvisited same-domain links to the frontier
+          let newQueuedCount = 0;
+          for (const link of sameDomainLinks) {
+            if (frontier.add(link)) {
+              newQueuedCount++;
+            }
+          }
+
+          crawlerStats.urlsQueued += newQueuedCount;
+
+          if (newQueuedCount > 0) {
+            notifyWaiters();
+          }
+
+          crawledPage = {
+            url: result.url,
+            title: result.title,
+            snippet: result.snippet,
+            status: result.status,
+            contentType: result.contentType,
+            byteLength: result.byteLength,
+            discoveredLinksCount: result.links.length,
+            sameDomainLinksCount: sameDomainLinks.length,
+            newLinksQueued: newQueuedCount,
+            links: sameDomainLinks,
+            dbId: stored.id,
+          };
+
+          log(
+            `   ↳ [Worker ${workerId}] Status: ${result.status} | Title: "${result.title}" | Found: ${result.links.length} links ` +
+              `(${sameDomainLinks.length} internal, +${newQueuedCount} queued) | ` +
+              `Queue: ${frontier.size()} | Visited: ${visited.size} | ` +
+              `💾 Stored (id: ${stored.id})`
+          );
+        } catch (err: any) {
+          crawlerStats.pagesFailed++;
+
+          crawledPage = {
+            url: currentUrl,
+            title: currentUrl,
+            snippet: `Error encountered while fetching page: ${err.message || "Unknown error"}`,
+            status: 0,
+            contentType: null,
+            byteLength: 0,
+            discoveredLinksCount: 0,
+            sameDomainLinksCount: 0,
+            newLinksQueued: 0,
+            links: [],
+            error: err.message || "Failed to fetch webpage",
+          };
+
+          log(`   ⚠️ [Worker ${workerId}] Error fetching ${currentUrl}: ${err.message}`);
         }
+
+        pages.push(crawledPage);
+
+        if (options.onPageCrawled) {
+          options.onPageCrawled(crawledPage, frontier.getStats());
+        }
+      } finally {
+        activeWorkers--;
+        notifyWaiters();
       }
 
-      // Add new unvisited same-domain links to the frontier
-      let newQueuedCount = 0;
-      for (const link of sameDomainLinks) {
-        if (frontier.add(link)) {
-          newQueuedCount++;
-        }
+      // Optional politeness delay between requests
+      if (shouldDelay && options.delayMs && options.delayMs > 0 && pagesCrawled < limit) {
+        await new Promise((resolve) => setTimeout(resolve, options.delayMs));
       }
-
-      crawledPage = {
-        url: result.url,
-        title: result.title,
-        snippet: result.snippet,
-        status: result.status,
-        contentType: result.contentType,
-        byteLength: result.byteLength,
-        discoveredLinksCount: result.links.length,
-        sameDomainLinksCount: sameDomainLinks.length,
-        newLinksQueued: newQueuedCount,
-        links: sameDomainLinks,
-        dbId: stored.id,
-      };
-
-      log(
-        `   ↳ Status: ${result.status} | Title: "${result.title}" | Found: ${result.links.length} links ` +
-          `(${sameDomainLinks.length} internal, +${newQueuedCount} queued) | ` +
-          `Queue: ${frontier.size()} | Visited: ${visited.size} | ` +
-          `💾 Stored (id: ${stored.id})`
-      );
-    } catch (err: any) {
-      crawledPage = {
-        url: currentUrl,
-        title: currentUrl,
-        snippet: `Error encountered while fetching page: ${err.message || "Unknown error"}`,
-        status: 0,
-        contentType: null,
-        byteLength: 0,
-        discoveredLinksCount: 0,
-        sameDomainLinksCount: 0,
-        newLinksQueued: 0,
-        links: [],
-        error: err.message || "Failed to fetch webpage",
-      };
-
-      log(`   ⚠️ Error fetching ${currentUrl}: ${err.message}`);
     }
+  };
 
-    pages.push(crawledPage);
+  await Promise.all(
+    Array.from({ length: workerCount }, (_, index) => runWorker(index + 1))
+  );
 
-    if (options.onPageCrawled) {
-      options.onPageCrawled(crawledPage, frontier.getStats());
-    }
-
-    // Optional politeness delay between requests
-    if (options.delayMs && options.delayMs > 0 && !frontier.isEmpty() && pagesCrawled < limit) {
-      await new Promise((resolve) => setTimeout(resolve, options.delayMs));
-    }
-  }
-
-  const durationMs = Date.now() - startTime;
+  const endTime = Date.now();
+  const durationMs = endTime - startTime;
+  const durationSeconds = durationMs / 1000;
   const stats = frontier.getStats();
 
-  log(`\n======================================================`);
-  log(`🏁 Crawl Complete!`);
-  log(`⏱️  Duration      : ${(durationMs / 1000).toFixed(2)}s`);
-  log(`📄 Pages Crawled : ${pages.length}`);
-  log(`🔍 Total Visited : ${visited.size}`);
-  log(`🔍 Total Seen    : ${stats.totalSeen}`);
-  log(`📬 Queue Left    : ${stats.queued}`);
-  log(`======================================================\n`);
+  crawlerStats.endTime = endTime;
+  crawlerStats.durationMs = durationMs;
+  crawlerStats.queueRemaining = stats.queued;
+  crawlerStats.throughput = durationSeconds > 0 ? crawlerStats.pagesSucceeded / durationSeconds : 0;
+
+  log(`\n========== Crawl Statistics ==========`);
+  log(`Workers:              ${crawlerStats.workers}`);
+  log(`Pages attempted:      ${crawlerStats.pagesAttempted}`);
+  log(`Pages succeeded:      ${crawlerStats.pagesSucceeded}`);
+  log(`Pages failed:         ${crawlerStats.pagesFailed}`);
+  log(`Blocked by robots:    ${crawlerStats.pagesBlockedByRobots}`);
+  log(``);
+  log(`URLs discovered:      ${crawlerStats.urlsDiscovered}`);
+  log(`URLs queued:          ${crawlerStats.urlsQueued}`);
+  log(`Retries:              ${crawlerStats.retries}`);
+  log(``);
+  log(`Duration:             ${durationSeconds.toFixed(2)}s`);
+  log(`Throughput:           ${crawlerStats.throughput.toFixed(2)} pages/sec`);
+  log(`Queue remaining:      ${crawlerStats.queueRemaining}`);
+  log(`======================================\n`);
 
   return {
     startUrl: normalizedStart,
@@ -406,6 +525,7 @@ export async function crawl(
     pages,
     queueRemaining: frontier.getQueue(),
     frontierStats: stats,
+    stats: crawlerStats,
     durationMs,
   };
 }
@@ -433,8 +553,14 @@ if (require.main === module) {
   const targetUrl = process.argv[2] || "https://quotes.toscrape.com";
   const limit = process.argv[3] ? parseInt(process.argv[3], 10) : 5;
 
-  crawl(targetUrl, limit).catch((err) => {
-    console.error("Crawl error:", err);
-    process.exit(1);
-  });
+  crawl(targetUrl, limit)
+    .then(async () => {
+      await closeDb();
+      process.exit(0);
+    })
+    .catch(async (err) => {
+      console.error("Crawl error:", err);
+      await closeDb();
+      process.exit(1);
+    });
 }

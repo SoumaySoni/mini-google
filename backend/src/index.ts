@@ -1,6 +1,6 @@
 import express, { Request, Response } from "express";
 import { fetchWebpage, crawl } from "./crawler";
-import { initDb, savePage, getPages, getPageByUrl, getPageCount, searchPages } from "./db";
+import { initDb, savePage, getPages, getPageByUrl, getPageCount, searchPagesPaginated } from "./db";
 
 const app = express();
 const PORT = process.env.PORT || 5000;
@@ -86,8 +86,8 @@ app.get("/api/pages/by-url", async (req: Request, res: Response) => {
 });
 
 /**
- * Search Endpoint: Find pages whose title or page_text contains the query
- * GET /api/search?q=<query>
+ * Search Endpoint: Find pages whose title or page_text matches the query (paginated)
+ * GET /api/search?q=<query>&page=1&limit=10
  */
 app.get("/api/search", async (req: Request, res: Response) => {
   const rawQuery = req.query.q;
@@ -101,15 +101,24 @@ app.get("/api/search", async (req: Request, res: Response) => {
   }
 
   const query = rawQuery.trim();
-  const limit = req.query.limit ? parseInt(req.query.limit as string, 10) : 50;
+  const parsedPage = req.query.page ? parseInt(req.query.page as string, 10) : 1;
+  const parsedLimit = req.query.limit ? parseInt(req.query.limit as string, 10) : 10;
+
+  const page = !isNaN(parsedPage) && parsedPage > 0 ? parsedPage : 1;
+  const limit = !isNaN(parsedLimit) && parsedLimit > 0 ? parsedLimit : 10;
 
   try {
-    const results = await searchPages(query, isNaN(limit) ? 50 : limit);
+    const paginated = await searchPagesPaginated(query, page, limit);
     res.json({
       success: true,
       query,
-      total: results.length,
-      results,
+      total: paginated.total,
+      page: paginated.page,
+      limit: paginated.limit,
+      totalPages: paginated.totalPages,
+      hasNextPage: paginated.hasNextPage,
+      hasPrevPage: paginated.hasPrevPage,
+      results: paginated.results,
     });
   } catch (error: any) {
     res.status(500).json({
@@ -151,6 +160,7 @@ app.post("/api/crawl", async (req: Request, res: Response) => {
       url: result.url,
       title: result.title,
       html: result.html,
+      pageText: result.pageText,
       status: result.status,
       contentType: result.contentType,
       crawledAt: new Date(),
@@ -205,6 +215,7 @@ app.get("/api/crawl", async (req: Request, res: Response) => {
       url: result.url,
       title: result.title,
       html: result.html,
+      pageText: result.pageText,
       status: result.status,
       contentType: result.contentType,
       crawledAt: new Date(),

@@ -138,12 +138,28 @@ export async function initDb(): Promise<void> {
       page_text TEXT,
       status INTEGER NOT NULL,
       content_type TEXT,
-      crawled_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+      crawled_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+      search_vector TSVECTOR GENERATED ALWAYS AS (
+        setweight(to_tsvector('english', COALESCE(title, '')), 'A') ||
+        setweight(to_tsvector('english', regexp_replace(COALESCE(url, ''), '[^a-zA-Z0-9]+', ' ', 'g')), 'B') ||
+        setweight(to_tsvector('english', COALESCE(page_text, '')), 'C')
+      ) STORED
     );
+  `);
+
+  // Ensure existing tables get the generated search_vector column
+  await db.query(`
+    ALTER TABLE pages
+    ADD COLUMN IF NOT EXISTS search_vector TSVECTOR GENERATED ALWAYS AS (
+      setweight(to_tsvector('english', COALESCE(title, '')), 'A') ||
+      setweight(to_tsvector('english', regexp_replace(COALESCE(url, ''), '[^a-zA-Z0-9]+', ' ', 'g')), 'B') ||
+      setweight(to_tsvector('english', COALESCE(page_text, '')), 'C')
+    ) STORED;
   `);
 
   await db.query(`CREATE INDEX IF NOT EXISTS idx_pages_url ON pages(url);`);
   await db.query(`CREATE INDEX IF NOT EXISTS idx_pages_crawled_at ON pages(crawled_at DESC);`);
+  await db.query(`CREATE INDEX IF NOT EXISTS idx_pages_search_vector ON pages USING GIN (search_vector);`);
 
   // Sync sequence to avoid collision if data was modified
   try {
@@ -263,7 +279,20 @@ export interface SearchResultItem {
 }
 
 /**
- * Extracts a concise snippet centered around the query keyword.
+ * Paginated search response returned by searchPagesPaginated.
+ */
+export interface PaginatedSearchResult {
+  total: number;
+  page: number;
+  limit: number;
+  totalPages: number;
+  hasNextPage: boolean;
+  hasPrevPage: boolean;
+  results: SearchResultItem[];
+}
+
+/**
+ * Extracts a concise snippet centered around the query keyword or first matching term.
  */
 export function generateSnippet(text: string | null | undefined, query: string, maxLength: number = 180): string {
   if (!text) return "";
@@ -271,15 +300,28 @@ export function generateSnippet(text: string | null | undefined, query: string, 
   if (clean.length <= maxLength) return clean;
 
   const lowerText = clean.toLowerCase();
-  const lowerQuery = query.toLowerCase();
-  const matchIndex = lowerText.indexOf(lowerQuery);
+  const trimmedQuery = query.trim().toLowerCase();
+  let matchIndex = trimmedQuery ? lowerText.indexOf(trimmedQuery) : -1;
+  let matchLength = trimmedQuery.length;
+
+  // Fall back to the earliest matching individual query term for multi-word queries
+  if (matchIndex === -1 && trimmedQuery) {
+    const terms = trimmedQuery.split(/\s+/).filter((t) => t.length > 0);
+    for (const term of terms) {
+      const idx = lowerText.indexOf(term);
+      if (idx !== -1 && (matchIndex === -1 || idx < matchIndex)) {
+        matchIndex = idx;
+        matchLength = term.length;
+      }
+    }
+  }
 
   if (matchIndex === -1) {
     return clean.slice(0, maxLength).trim() + "...";
   }
 
   const start = Math.max(0, matchIndex - 40);
-  const end = Math.min(clean.length, matchIndex + query.length + 100);
+  const end = Math.min(clean.length, matchIndex + matchLength + 100);
 
   let snippet = clean.slice(start, end).trim();
   if (start > 0) snippet = "..." + snippet;
@@ -289,47 +331,115 @@ export function generateSnippet(text: string | null | undefined, query: string, 
 }
 
 /**
- * Performs a PostgreSQL Full-Text Search (FTS) across page titles and text content,
- * ranked by relevance using ts_rank.
+ * Performs a weighted PostgreSQL Full-Text Search (FTS) across page titles, URLs, and body text,
+ * returning both the paginated results slice and total match count.
+ *
+ * Ranking signals:
+ * - Weighted tsvector: Title (A = 1.0) > URL tokens (B = 0.4) > Body text (C = 0.2)
+ * - Length-normalized ts_rank (flag 1: divides by 1 + log(document length))
+ * - Exact-match boosts for title (+0.5), URL (+0.3), and phrase match (+0.25)
+ * - Freshness tie-breaker (crawled_at DESC)
  *
  * @param query - The user search string.
- * @param limit - Maximum number of matching pages to return (default: 50).
+ * @param page - 1-based page number (default: 1).
+ * @param limit - Maximum number of matching pages per page (default: 10).
  */
-export async function searchPages(query: string, limit: number = 50): Promise<SearchResultItem[]> {
+export async function searchPagesPaginated(
+  query: string,
+  page: number = 1,
+  limit: number = 10
+): Promise<PaginatedSearchResult> {
   const trimmed = query.trim();
+  const safeLimit = Math.max(1, Math.min(50, Math.floor(limit) || 10));
+  const safePage = Math.max(1, Math.floor(page) || 1);
+  const offset = (safePage - 1) * safeLimit;
+
   if (!trimmed) {
-    return [];
+    return {
+      total: 0,
+      page: safePage,
+      limit: safeLimit,
+      totalPages: 0,
+      hasNextPage: false,
+      hasPrevPage: false,
+      results: [],
+    };
   }
 
   const db = await getDb();
 
   const sql = `
+    WITH queries AS (
+      SELECT
+        plainto_tsquery('english', $1) AS tsq,
+        phraseto_tsquery('english', $1) AS phrase_tsq
+    )
     SELECT
-      id,
-      url,
-      title,
-      page_text,
-      ts_rank(
-        to_tsvector('english', COALESCE(title, '') || ' ' || COALESCE(page_text, '')),
-        plainto_tsquery('english', $1)
+      p.id,
+      p.url,
+      p.title,
+      p.page_text,
+      COUNT(*) OVER()::INTEGER AS total_count,
+      (
+        ts_rank('{0.1, 0.2, 0.4, 1.0}', p.search_vector, q.tsq, 1) +
+        CASE WHEN p.title ILIKE '%' || $1 || '%' THEN 0.5 ELSE 0 END +
+        CASE WHEN p.url ILIKE '%' || $1 || '%' THEN 0.3 ELSE 0 END +
+        CASE WHEN p.search_vector @@ q.phrase_tsq THEN 0.25 ELSE 0 END
       ) AS rank
-    FROM pages
-    WHERE to_tsvector('english', COALESCE(title, '') || ' ' || COALESCE(page_text, '')) @@ plainto_tsquery('english', $1)
-    ORDER BY rank DESC, crawled_at DESC
-    LIMIT $2;
+    FROM pages p, queries q
+    WHERE p.search_vector @@ q.tsq
+    ORDER BY rank DESC, p.crawled_at DESC
+    LIMIT $2 OFFSET $3;
   `;
 
-  const res = await db.query<{ id: number; url: string; title: string | null; page_text: string | null }>(
-    sql,
-    [trimmed, limit]
-  );
+  const res = await db.query<{
+    id: number;
+    url: string;
+    title: string | null;
+    page_text: string | null;
+    total_count: number;
+  }>(sql, [trimmed, safeLimit, offset]);
 
-  return res.rows.map((row) => ({
-    id: Number(row.id),
-    url: row.url,
-    title: row.title || row.url,
-    snippet: generateSnippet(row.page_text, trimmed),
-  }));
+  let total = res.rows.length > 0 ? Number(res.rows[0].total_count) : 0;
+
+  // If offset is past the last page, query the actual total count so pagination metadata stays accurate
+  if (res.rows.length === 0 && offset > 0) {
+    const countSql = `
+      SELECT COUNT(*)::INTEGER AS total_count
+      FROM pages
+      WHERE search_vector @@ plainto_tsquery('english', $1);
+    `;
+    const countRes = await db.query<{ total_count: number }>(countSql, [trimmed]);
+    total = Number(countRes.rows[0]?.total_count || 0);
+  }
+
+  const totalPages = total > 0 ? Math.ceil(total / safeLimit) : 0;
+
+  return {
+    total,
+    page: safePage,
+    limit: safeLimit,
+    totalPages,
+    hasNextPage: safePage < totalPages,
+    hasPrevPage: safePage > 1 && totalPages > 0,
+    results: res.rows.map((row) => ({
+      id: Number(row.id),
+      url: row.url,
+      title: row.title || row.url,
+      snippet: generateSnippet(row.page_text, trimmed),
+    })),
+  };
+}
+
+/**
+ * Performs a weighted PostgreSQL Full-Text Search (FTS) across page titles, URLs, and body text.
+ *
+ * @param query - The user search string.
+ * @param limit - Maximum number of matching pages to return (default: 50).
+ */
+export async function searchPages(query: string, limit: number = 50): Promise<SearchResultItem[]> {
+  const { results } = await searchPagesPaginated(query, 1, limit);
+  return results;
 }
 
 /**

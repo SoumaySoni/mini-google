@@ -75,4 +75,10 @@ export async function saveCrawledPage(result: CrawlResult): Promise<SavedPage> {
   };
 }
 
-export { searchPages, SearchResultItem, generateSnippet } from "./db";
+export {
+  searchPages,
+  searchPagesPaginated,
+  SearchResultItem,
+  PaginatedSearchResult,
+  generateSnippet,
+} from "./db";
